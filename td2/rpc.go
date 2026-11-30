@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strings"
 	"time"
 
 	dash "github.com/MictoNode/enchanted-tenderduty/td2/dashboard"
@@ -139,6 +140,55 @@ func (cc *ChainConfig) newRpc() error {
 	return errors.New("no usable endpoints available for " + cc.ChainId)
 }
 
+// clientNeedsReselect reports whether the sticky rpc client points at a node
+// that is marked down while at least one other node is healthy. The client is
+// otherwise never re-selected while the websocket is alive, so a node whose
+// HTTP api broke (while its websocket kept streaming blocks) would keep
+// failing every signing-info refresh: the dashboard then flips to Inactive and
+// missed/jailed accounting goes stale for the whole outage.
+// Callers must hold cc.stateMux.
+func (cc *ChainConfig) clientNeedsReselect(remote string) bool {
+	remote = strings.TrimSuffix(remote, "/")
+	if remote == "" {
+		return false
+	}
+	clientDown, otherUp := false, false
+	for _, node := range cc.Nodes {
+		if strings.TrimSuffix(node.Url, "/") == remote {
+			clientDown = node.down
+			continue
+		}
+		if !node.down {
+			otherUp = true
+		}
+	}
+	return clientDown && otherUp
+}
+
+// reselectClient re-points the sticky rpc client at the first node that is not
+// marked down and is not the current one. Unlike newRpc it never clears alarms
+// or flags noNodes: the websocket stream is still alive on the old node, so a
+// failed re-point here must not wipe an active alarm.
+func (cc *ChainConfig) reselectClient() {
+	cc.stateMux.Lock()
+	defer cc.stateMux.Unlock()
+	cur := ""
+	if cc.client != nil {
+		cur = strings.TrimSuffix(cc.client.Remote(), "/")
+	}
+	for _, node := range cc.Nodes {
+		if node.down || strings.TrimSuffix(node.Url, "/") == cur {
+			continue
+		}
+		client, err := rpchttp.New(node.Url, "/websocket")
+		if err != nil {
+			continue
+		}
+		cc.client = client
+		return
+	}
+}
+
 // nodeLagCheck feeds the node-lag gauge and fires an alert when a node falls
 // more than td.NodeLagAlertBlocks behind the head (0 disables alerting).
 func nodeLagCheck(cc *ChainConfig, node *NodeConfig, lag int64) {
@@ -248,12 +298,22 @@ func (cc *ChainConfig) monitorHealth(ctx context.Context, chainName string) {
 
 			cc.stateMux.RLock()
 			clientNil = cc.client == nil
+			remote := ""
+			if !clientNil {
+				remote = cc.client.Remote()
+			}
+			reselect := !clientNil && cc.clientNeedsReselect(remote)
 			cc.stateMux.RUnlock()
 			if clientNil {
 				e := cc.newRpc()
 				if e != nil {
 					l("💥", cc.ChainId, e)
 				}
+			} else if reselect {
+				// The websocket can outlive its node's HTTP api. Without this the
+				// minute refresh keeps querying the broken node and the dashboard
+				// shows a stale bonded/missed state (prod 2026-11-30).
+				cc.reselectClient()
 			}
 			cc.stateMux.Lock()
 			if cc.valInfo != nil {

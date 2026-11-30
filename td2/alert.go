@@ -933,13 +933,13 @@ func (cc *ChainConfig) watch() {
 				// clear the alert
 				nodeAlarms[node.Url] = false
 				node.wasDown = false
-				td.alert(
-					cc.name,
-					fmt.Sprintf("Severity: %s\nRPC node %s has been down for > %d minutes on %s", td.NodeDownSeverity, node.Url, td.NodeDownMin, cc.ChainId),
-					"info",
-					true,
-					&node.Url,
-				)
+				nodeDownMsg := fmt.Sprintf("Severity: %s\nRPC node %s has been down for > %d minutes on %s", td.NodeDownSeverity, node.Url, td.NodeDownMin, cc.ChainId)
+				// Only resolve an alarm that actually fired: a blip shorter than
+				// node_down_alert_minutes never fired one, and resolving it made
+				// every sink log "no corresponding alert" (prod 2026-11-30).
+				if alarms.hasMessage(cc.name, nodeDownMsg) {
+					td.alert(cc.name, nodeDownMsg, "info", true, &node.Url)
+				}
 				cc.activeAlerts = alarms.getCount(cc.name)
 			}
 		}

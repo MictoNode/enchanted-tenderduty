@@ -54,10 +54,18 @@ func (cc *ChainConfig) GetValInfo(first bool) (err error) {
 	// Fetch info from /cosmos.staking.v1beta1.Query/Validator
 	// it's easier to ask people to provide valoper since it's readily available on
 	// explorers, so make it easy and lookup the consensus key for them.
-	cc.valInfo.Conspub, cc.valInfo.Moniker, cc.valInfo.Jailed, cc.valInfo.Bonded, err = getVal(ctx, client, cc.ValAddress)
+	pub, moniker, jailed, bonded, err := getVal(ctx, client, cc.ValAddress)
 	if err != nil {
+		// Preserve the previous validator state on a transient RPC failure. The
+		// multi-value assignment would otherwise write getVal's zero values into
+		// valInfo, flipping the dashboard to "Inactive" and faking an inactive
+		// alarm transition (prod 2026-11-30: one of two RPC nodes served
+		// Cloudflare error pages for 13 minutes while its websocket kept
+		// streaming blocks). Same rule as the gno provider's realm-failure
+		// preservation.
 		return
 	}
+	cc.valInfo.Conspub, cc.valInfo.Moniker, cc.valInfo.Jailed, cc.valInfo.Bonded = pub, moniker, jailed, bonded
 	if first && cc.valInfo.Bonded {
 		l(fmt.Sprintf("⚙️ found %s (%s) in validator set", cc.ValAddress, cc.valInfo.Moniker))
 	} else if first && !cc.valInfo.Bonded {
