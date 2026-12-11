@@ -401,6 +401,14 @@ type NodeConfig struct {
 	syncing   bool
 	lastMsg   string
 	downSince time.Time
+	// wsDown marks an endpoint whose HTTP API is healthy but whose websocket
+	// subscription delivers no events. newRpc prefers other healthy nodes while
+	// this is set; the flag clears once the endpoint's stream produces a block.
+	wsDown bool
+	// headHeight is the node's latest block height as last reported by the HTTP
+	// health check. It is the evidence used to tell "our websocket is silent"
+	// apart from "the chain itself is not producing blocks".
+	headHeight int64
 }
 
 // PDConfig is the information required to send alerts to PagerDuty

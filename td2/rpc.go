@@ -84,18 +84,30 @@ func (cc *ChainConfig) newRpc() error {
 		}
 		endpoint.lastMsg = msg
 	}
-	for _, endpoint := range cc.Nodes {
-		cc.stateMux.RLock()
-		endpointDown := endpoint.down
-		cc.stateMux.RUnlock()
-		if anyWorking && endpointDown {
-			continue
+	tryNodes := func(skipWsDown bool) bool {
+		for _, endpoint := range cc.Nodes {
+			cc.stateMux.RLock()
+			endpointDown, endpointWsDown := endpoint.down, endpoint.wsDown
+			cc.stateMux.RUnlock()
+			if anyWorking && endpointDown {
+				continue
+			}
+			if skipWsDown && endpointWsDown {
+				continue
+			}
+			if msg, failed, syncing := tryUrl(endpoint.Url); failed {
+				endpoint.syncing = syncing
+				down(endpoint, msg)
+				continue
+			}
+			return true
 		}
-		if msg, failed, syncing := tryUrl(endpoint.Url); failed {
-			endpoint.syncing = syncing
-			down(endpoint, msg)
-			continue
-		}
+		return false
+	}
+	// Prefer endpoints that are not known to have a silent websocket, then fall
+	// back to every healthy node. The fallback keeps a single silent endpoint
+	// from locking the chain out when it is the only one left.
+	if tryNodes(true) || tryNodes(false) {
 		return nil
 	}
 	if cc.PublicFallback {
@@ -186,6 +198,52 @@ func (cc *ChainConfig) reselectClient() {
 		}
 		cc.client = client
 		return
+	}
+}
+
+// markWsFailure is called when a websocket run ends. If another healthy node's
+// HTTP head has already moved past the last block this stream delivered, the
+// chain is advancing and this endpoint's websocket is the broken part (its
+// /status can still be fine, so monitorHealth never marks it down). Setting
+// wsDown makes newRpc try a different endpoint instead of reconnecting to the
+// same silent node every minute (prod 2026-12-11: a public RPC acknowledged
+// the subscription but never emitted a block).
+func (cc *ChainConfig) markWsFailure(remote string) {
+	remote = strings.TrimSuffix(remote, "/")
+	if remote == "" {
+		return
+	}
+	cc.stateMux.Lock()
+	defer cc.stateMux.Unlock()
+	var target *NodeConfig
+	advanced := false
+	for _, node := range cc.Nodes {
+		if strings.TrimSuffix(node.Url, "/") == remote {
+			target = node
+			continue
+		}
+		if !node.down && node.headHeight > cc.lastBlockNum {
+			advanced = true
+		}
+	}
+	if target == nil || !advanced || target.wsDown {
+		return
+	}
+	target.wsDown = true
+	target.lastMsg = "websocket delivered no blocks while the chain advanced"
+	l(fmt.Sprintf("⚠️ %-12s websocket on %s is silent while the chain advances, trying another endpoint", cc.ChainId, target.Url))
+}
+
+// clearWsDownLocked re-admits an endpoint into newRpc selection after its
+// websocket stream has actually delivered a block.
+// Callers must hold cc.stateMux.
+func (cc *ChainConfig) clearWsDownLocked(remote string) {
+	remote = strings.TrimSuffix(remote, "/")
+	for _, node := range cc.Nodes {
+		if strings.TrimSuffix(node.Url, "/") == remote {
+			node.wsDown = false
+			return
+		}
 	}
 }
 
@@ -289,6 +347,7 @@ func (cc *ChainConfig) monitorHealth(ctx context.Context, chainName string) {
 					node.down = false
 					node.syncing = false
 					node.downSince = time.Unix(0, 0)
+					node.headHeight = status.SyncInfo.LatestBlockHeight
 					cc.noNodes = false
 					cc.stateMux.Unlock()
 					td.statsChan <- cc.mkUpdate(metricNodeDownSeconds, 0, node.Url)

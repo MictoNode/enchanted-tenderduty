@@ -102,6 +102,10 @@ func (cc *ChainConfig) WsRun() {
 	cc.stateMux.RLock()
 	rpcClient := cc.client
 	cc.stateMux.RUnlock()
+	// A run that ends while the chain advances elsewhere means this endpoint's
+	// websocket is silent even though its HTTP api is healthy: demote it so the
+	// restart picks another node instead of reconnecting here forever.
+	defer cc.markWsFailure(rpcClient.Remote())
 	cc.wsclient, err = NewClient(rpcClient.Remote(), true)
 	if err != nil {
 		l(err)
@@ -117,12 +121,19 @@ func (cc *ChainConfig) WsRun() {
 	// This go func processes the results returned by the listeners. It has most of the logic on where data is sent,
 	// like dashboards or prometheus.
 	resultChan := make(chan StatusUpdate)
+	wsCleared := false
 	go func() {
 		var signState StatusType = -1
 		for {
 			select {
 			case update := <-resultChan:
 				cc.stateMux.Lock()
+				if update.Final && !wsCleared {
+					// The stream is proven alive: allow this endpoint back into
+					// newRpc selection if it was demoted earlier.
+					wsCleared = true
+					cc.clearWsDownLocked(rpcClient.Remote())
+				}
 				if update.Final && update.Height%20 == 0 {
 					l(fmt.Sprintf("🧊 %-12s block %d", cc.ChainId, update.Height))
 				}

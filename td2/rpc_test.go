@@ -1,6 +1,9 @@
 package tenderduty
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	rpchttp "github.com/tendermint/tendermint/rpc/client/http"
@@ -36,6 +39,139 @@ func TestClientNeedsReselect(t *testing.T) {
 	cc.Nodes[1].down = true
 	if cc.clientNeedsReselect("https://a.example") {
 		t.Error("must not reselect when every node is down")
+	}
+}
+
+// fakeCometStatusServer answers the JSON-RPC "status" call the way a healthy
+// CometBFT node does, so newRpc can resolve an endpoint without a real chain.
+func fakeCometStatusServer(t *testing.T, network string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method != "status" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"result": map[string]interface{}{
+				"node_info": map[string]interface{}{"network": network},
+				"sync_info": map[string]interface{}{
+					"latest_block_height": "100",
+					"catching_up":         false,
+				},
+			},
+		})
+	}))
+}
+
+// A node whose HTTP api is healthy but whose websocket never emits a block must
+// not keep winning the endpoint selection: otherwise the run loop reconnects to
+// the same silent node every minute and the 2nd RPC is never tried.
+func TestNewRpcPrefersNodeWithoutSilentWebsocket(t *testing.T) {
+	silent := fakeCometStatusServer(t, "chain-1")
+	defer silent.Close()
+	good := fakeCometStatusServer(t, "chain-1")
+	defer good.Close()
+	cc := &ChainConfig{
+		ChainId: "chain-1",
+		Nodes: []*NodeConfig{
+			{Url: silent.URL},
+			{Url: good.URL},
+		},
+	}
+	cc.Nodes[0].wsDown = true
+	if err := cc.newRpc(); err != nil {
+		t.Fatalf("newRpc: %s", err)
+	}
+	if got := cc.client.Remote(); got != good.URL {
+		t.Errorf("client remote = %q, want %q (wsDown node must be skipped)", got, good.URL)
+	}
+
+	// When every endpoint is demoted the fallback must still pick one, in
+	// config order, so a single silent endpoint never locks the chain out.
+	cc.Nodes[0].wsDown = true
+	cc.Nodes[1].wsDown = true
+	if err := cc.newRpc(); err != nil {
+		t.Fatalf("newRpc fallback: %s", err)
+	}
+	if got := cc.client.Remote(); got != silent.URL {
+		t.Errorf("fallback client remote = %q, want %q", got, silent.URL)
+	}
+}
+
+func TestMarkWsFailureOnlyWhenChainAdvances(t *testing.T) {
+	cc := &ChainConfig{
+		ChainId: "chain-1",
+		Nodes: []*NodeConfig{
+			{Url: "https://silent.example"},
+			{Url: "https://good.example", headHeight: 100},
+		},
+		lastBlockNum: 90,
+	}
+	cc.markWsFailure("https://silent.example/")
+	if !cc.Nodes[0].wsDown {
+		t.Fatal("silent websocket was not marked wsDown")
+	}
+	if cc.Nodes[1].wsDown {
+		t.Fatal("healthy peer websocket must not be marked")
+	}
+	// Idempotent: a second end of run keeps the same state.
+	cc.markWsFailure("https://silent.example")
+	if !cc.Nodes[0].wsDown {
+		t.Fatal("wsDown flag was lost")
+	}
+
+	// Halted chain: no other node advanced past the last block we saw.
+	halted := &ChainConfig{
+		ChainId: "chain-1",
+		Nodes: []*NodeConfig{
+			{Url: "https://silent.example"},
+			{Url: "https://good.example", headHeight: 90},
+		},
+		lastBlockNum: 90,
+	}
+	halted.markWsFailure("https://silent.example")
+	if halted.Nodes[0].wsDown {
+		t.Fatal("chain halt must not be blamed on the websocket endpoint")
+	}
+
+	// A down peer's stale head proves nothing about the chain moving.
+	peerDown := &ChainConfig{
+		ChainId: "chain-1",
+		Nodes: []*NodeConfig{
+			{Url: "https://silent.example"},
+			{Url: "https://good.example", headHeight: 200, down: true},
+		},
+		lastBlockNum: 90,
+	}
+	peerDown.markWsFailure("https://silent.example")
+	if peerDown.Nodes[0].wsDown {
+		t.Fatal("a down peer's head must not be used as advance evidence")
+	}
+
+	// Unknown endpoints (public fallback) are ignored.
+	cc.markWsFailure("https://public.example")
+}
+
+func TestClearWsDownWhenStreamDeliversBlock(t *testing.T) {
+	cc := &ChainConfig{Nodes: []*NodeConfig{
+		{Url: "https://a.example", wsDown: true},
+		{Url: "https://b.example"},
+	}}
+	cc.stateMux.Lock()
+	cc.clearWsDownLocked("https://a.example/")
+	cc.stateMux.Unlock()
+	if cc.Nodes[0].wsDown {
+		t.Fatal("endpoint still wsDown after its stream delivered a block")
+	}
+	if cc.Nodes[1].wsDown {
+		t.Fatal("clearWsDownLocked touched an unrelated node")
 	}
 }
 
