@@ -102,6 +102,17 @@ func (cc *ChainConfig) WsRun() {
 	cc.stateMux.RLock()
 	rpcClient := cc.client
 	cc.stateMux.RUnlock()
+	// Expose the active stream endpoint and allow monitorHealth to cancel this
+	// run when a higher-head RPC proves the chain has advanced past this stream.
+	cc.stateMux.Lock()
+	cc.activeRpc = strings.TrimSuffix(rpcClient.Remote(), "/")
+	cc.wsCancel = cancel
+	cc.stateMux.Unlock()
+	defer func() {
+		cc.stateMux.Lock()
+		cc.wsCancel = nil
+		cc.stateMux.Unlock()
+	}()
 	// A run that ends while the chain advances elsewhere means this endpoint's
 	// websocket is silent even though its HTTP api is healthy: demote it so the
 	// restart picks another node instead of reconnecting here forever.
@@ -135,7 +146,7 @@ func (cc *ChainConfig) WsRun() {
 					cc.clearWsDownLocked(rpcClient.Remote())
 				}
 				if update.Final && update.Height%20 == 0 {
-					l(fmt.Sprintf("🧊 %-12s block %d", cc.ChainId, update.Height))
+					l(fmt.Sprintf("🧊 %-12s block %d via %s", cc.ChainId, update.Height, rpcClient.Remote()))
 				}
 				if update.Status > signState && cc.valInfo.Bonded {
 					signState = update.Status

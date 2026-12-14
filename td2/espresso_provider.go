@@ -773,6 +773,7 @@ func (cc *ChainConfig) espressoMonitorHealth(ctx context.Context, chainName stri
 			// gnoMonitorHealth: watch() compares lastValInfo against valInfo to
 			// detect a real bonded→unbonded transition.
 			cc.stateMux.Lock()
+			activeRPC := cc.activeRpc
 			if cc.valInfo != nil {
 				cc.lastValInfo = &ValInfo{
 					Moniker: cc.valInfo.Moniker, Bonded: cc.valInfo.Bonded, Jailed: cc.valInfo.Jailed,
@@ -781,6 +782,9 @@ func (cc *ChainConfig) espressoMonitorHealth(ctx context.Context, chainName stri
 				}
 			}
 			cc.stateMux.Unlock()
+			if activeRPC != "" {
+				l(fmt.Sprintf("🔌 %-12s active RPC %s (head %d)", cc.ChainId, activeRPC, headH))
+			}
 			if e := cc.EspressoGetValInfo(false); e != nil {
 				l("❓ refreshing espresso validator info for", chainName, e)
 			}

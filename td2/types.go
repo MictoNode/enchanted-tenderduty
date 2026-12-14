@@ -150,6 +150,13 @@ type ChainConfig struct {
 	lastBlockTime  time.Time
 	lastBlockAlarm bool
 	lastBlockNum   int64
+	// activeRpc is the RPC currently serving monitoring data (the websocket
+	// stream for cosmos, the highest-head poller endpoint for gno/espresso).
+	// Guarded by stateMux; logged so operators can see which node is in use.
+	activeRpc string
+	// wsCancel cancels the current cosmos websocket run so a health tick can
+	// force a reconnect to a higher-head endpoint. Guarded by stateMux.
+	wsCancel       context.CancelFunc
 	gnoRpcEndpoint string     // gno: the working RPC base URL chosen by gnoNewRpc
 	gnoWin         *gnoWindow // gno: sliding signing-health window (gno_signed_blocks_window)
 	// gnoBondMissStreak counts consecutive definitive not-bonded /validators

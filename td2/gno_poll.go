@@ -165,9 +165,12 @@ func (cc *ChainConfig) PollRun() {
 			for i := range cc.Nodes {
 				node := cc.Nodes[i]
 				cc.stateMux.RLock()
-				down, nodeURL := node.down, node.Url
+				down, syncing, nodeURL := node.down, node.syncing, node.Url
 				cc.stateMux.RUnlock()
-				if down {
+				// A catching-up node marked by health/gnoNewRpc is still a valid
+				// head source (and may be the upgraded node); only truly failed
+				// endpoints are skipped.
+				if down && !syncing {
 					continue
 				}
 				cid, hs, _, err := GnoGetStatus(nodeURL)
@@ -185,6 +188,12 @@ func (cc *ChainConfig) PollRun() {
 				if h > bestHeight {
 					bestHeight, bestURL = h, nodeURL
 				}
+			}
+			if bestURL != "" {
+				cc.stateMux.Lock()
+				cc.activeRpc = bestURL
+				cc.gnoRpcEndpoint = bestURL
+				cc.stateMux.Unlock()
 			}
 			// A commit is only final once the NEXT block exists: /commit?height=head
 			// returns an in-progress precommit set (dozens of nulls) that briefly
@@ -335,7 +344,7 @@ func (cc *ChainConfig) PollRun() {
 
 			cc.stateMux.Lock()
 			if lastHeight%20 == 0 {
-				l(fmt.Sprintf("🧊 %-12s block %d", cc.ChainId, lastHeight))
+				l(fmt.Sprintf("🧊 %-12s block %d via %s", cc.ChainId, lastHeight, bestURL))
 			}
 			sinceLast := time.Since(cc.lastBlockTime).Seconds()
 			cc.lastBlockTime = time.Now()

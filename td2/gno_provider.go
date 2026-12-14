@@ -433,16 +433,24 @@ func (cc *ChainConfig) GnoGetValInfo(first bool) error {
 	return nil
 }
 
-// gnoNewRpc selects a working gno RPC endpoint and records it on cc.gnoRpcEndpoint.
+// gnoNewRpc selects the healthy synced gno RPC with the highest reported head
+// (config order breaks ties) and records it on cc.gnoRpcEndpoint. A stale RPC
+// must never win simply because it is listed first in the config.
 func (cc *ChainConfig) gnoNewRpc() error {
+	type gnoCandidate struct {
+		node   *NodeConfig
+		height int64
+	}
+	var best *gnoCandidate
 	for _, ep := range cc.Nodes {
-		cid, _, catching, err := GnoGetStatus(ep.Url)
+		cid, nh, catching, err := GnoGetStatus(ep.Url)
 		if err != nil {
 			cc.stateMux.Lock()
 			if !ep.down {
 				ep.down = true
 				ep.downSince = time.Now()
 			}
+			ep.syncing = false
 			ep.lastMsg = fmt.Sprintf("❌ gno status failed %s: %s", ep.Url, err)
 			msg := ep.lastMsg
 			cc.stateMux.Unlock()
@@ -455,6 +463,7 @@ func (cc *ChainConfig) gnoNewRpc() error {
 				ep.down = true
 				ep.downSince = time.Now()
 			}
+			ep.syncing = false
 			ep.lastMsg = fmt.Sprintf("chain id %s on %s does not match %s", cid, ep.Url, cc.ChainId)
 			msg := ep.lastMsg
 			cc.stateMux.Unlock()
@@ -474,14 +483,32 @@ func (cc *ChainConfig) gnoNewRpc() error {
 			l(msg)
 			continue
 		}
+		height, _ := strconv.ParseInt(nh, 10, 64)
 		cc.stateMux.Lock()
+		if ep.down {
+			ep.lastMsg = ""
+			ep.wasDown = true
+		}
 		ep.down = false
 		ep.syncing = false
 		ep.downSince = time.Unix(0, 0)
 		ep.lastMsg = ""
-		cc.gnoRpcEndpoint = ep.Url
+		ep.headHeight = height
+		cc.stateMux.Unlock()
+		if best == nil || height > best.height {
+			best = &gnoCandidate{node: ep, height: height}
+		}
+	}
+	if best != nil {
+		cc.stateMux.Lock()
+		oldActive := cc.activeRpc
+		cc.gnoRpcEndpoint = best.node.Url
+		cc.activeRpc = best.node.Url
 		cc.noNodes = false
 		cc.stateMux.Unlock()
+		if oldActive != best.node.Url {
+			l(fmt.Sprintf("🔌 %-12s active RPC %s (head %d)", cc.ChainId, best.node.Url, best.height))
+		}
 		return nil
 	}
 	if cc.PublicFallback {
@@ -490,6 +517,7 @@ func (cc *ChainConfig) gnoNewRpc() error {
 	alarms.clearAll(cc.name)
 	cc.stateMux.Lock()
 	cc.noNodes = true
+	cc.activeRpc = ""
 	cc.lastError = "no usable RPC endpoints available for " + cc.ChainId
 	lastError := cc.lastError
 	status := &dash.ChainStatus{
@@ -590,6 +618,7 @@ func (cc *ChainConfig) gnoMonitorHealth(ctx context.Context, chainName string) {
 				}
 			}
 			cc.stateMux.Lock()
+			activeRPC := cc.activeRpc
 			if cc.valInfo != nil {
 				cc.lastValInfo = &ValInfo{
 					Moniker: cc.valInfo.Moniker, Bonded: cc.valInfo.Bonded, Jailed: cc.valInfo.Jailed,
@@ -598,6 +627,9 @@ func (cc *ChainConfig) gnoMonitorHealth(ctx context.Context, chainName string) {
 				}
 			}
 			cc.stateMux.Unlock()
+			if activeRPC != "" {
+				l(fmt.Sprintf("🔌 %-12s active RPC %s (head %d)", cc.ChainId, activeRPC, headH))
+			}
 			if e := cc.GnoGetValInfo(false); e != nil {
 				l("❓ refreshing gno validator info for", cc.ValAddress, e)
 			}
@@ -617,6 +649,7 @@ func alertNodeDown(cc *ChainConfig, node *NodeConfig, msg string) {
 		node.down = true
 		node.downSince = time.Now()
 	}
+	node.syncing = false
 	node.lastMsg = fmt.Sprintf("%-12s node %s is %s", cc.name, node.Url, msg)
 	lastMsg := node.lastMsg
 	cc.stateMux.Unlock()

@@ -153,6 +153,89 @@ func TestPollRunRestartDoesNotAdvanceOnStaleHead(t *testing.T) {
 	}
 }
 
+// A network upgrade leaves one gno RPC at the old head and another advancing.
+// PollRun must take the highest head even when the upgraded node is still
+// flagged catching-up (down+syncing) from the health probe.
+func TestPollRunUsesHighestHeadNode(t *testing.T) {
+	shortenPollTimers(t, 20*time.Millisecond, time.Minute)
+
+	signing := "1111111123456789abcdef0123456789abcdef01"
+	oldSrv := httptest.NewServer(gnoNodeHandler(
+		func() int64 { return 100 },
+		func(int64) (string, string) { return signing, signing },
+	))
+	defer oldSrv.Close()
+	newSrv := httptest.NewServer(gnoNodeHandler(
+		func() int64 { return 120 },
+		func(int64) (string, string) { return signing, signing },
+	))
+	defer newSrv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	withCtx(t, ctx)
+
+	cc := newGnoTestChain("Gnoland-T", "t", oldSrv.URL, signing, true, 100)
+	cc.Nodes = []*NodeConfig{
+		{Url: oldSrv.URL},
+		{Url: newSrv.URL, down: true, syncing: true},
+	}
+	done := make(chan struct{})
+	go func() { cc.PollRun(); close(done) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		cc.stateMux.RLock()
+		h, active := cc.lastBlockNum, cc.activeRpc
+		cc.stateMux.RUnlock()
+		if h == 119 {
+			if active != newSrv.URL {
+				cancel()
+				<-done
+				t.Fatalf("activeRpc = %q, want highest-head node %q", active, newSrv.URL)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			<-done
+			t.Fatalf("poller did not advance to highest head 119, lastBlockNum=%d", h)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+}
+
+// gnoNewRpc must select the highest healthy head instead of the first config
+// entry so an upgraded RPC wins over a stale one.
+func TestGnoNewRpcPicksHighestHead(t *testing.T) {
+	oldSrv := httptest.NewServer(gnoNodeHandler(
+		func() int64 { return 100 },
+		func(int64) (string, string) { return "", "" },
+	))
+	defer oldSrv.Close()
+	newSrv := httptest.NewServer(gnoNodeHandler(
+		func() int64 { return 140 },
+		func(int64) (string, string) { return "", "" },
+	))
+	defer newSrv.Close()
+	cc := &ChainConfig{
+		name:    "Gnoland-T",
+		ChainId: "t",
+		Nodes:   []*NodeConfig{{Url: oldSrv.URL}, {Url: newSrv.URL}},
+	}
+	if err := cc.gnoNewRpc(); err != nil {
+		t.Fatalf("gnoNewRpc: %s", err)
+	}
+	if cc.gnoRpcEndpoint != newSrv.URL {
+		t.Errorf("gnoRpcEndpoint = %q, want %q", cc.gnoRpcEndpoint, newSrv.URL)
+	}
+	if cc.activeRpc != newSrv.URL {
+		t.Errorf("activeRpc = %q, want %q", cc.activeRpc, newSrv.URL)
+	}
+}
+
 // TestPollRunAcceptsChainHeightReset: a re-genesis (upgrade with fresh heights)
 // makes the head lower than the last processed height. That must not freeze
 // monitoring — after the idle window the new head is accepted and polling resumes.

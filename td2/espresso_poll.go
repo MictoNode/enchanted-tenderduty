@@ -96,6 +96,7 @@ func (cc *ChainConfig) EspressoPollRun() {
 			tickN++
 			// Chain head: poll-all, highest height wins.
 			head := int64(-1)
+			var headURL string
 			for _, n := range cc.Nodes {
 				cc.stateMux.RLock()
 				down, url := n.down, n.Url
@@ -108,8 +109,13 @@ func (cc *ChainConfig) EspressoPollRun() {
 					continue
 				}
 				if h > head {
-					head = h
+					head, headURL = h, url
 				}
+			}
+			if headURL != "" {
+				cc.stateMux.Lock()
+				cc.activeRpc = headURL
+				cc.stateMux.Unlock()
 			}
 
 			var st *espressoStatus
@@ -418,7 +424,7 @@ func (cc *ChainConfig) EspressoPollRun() {
 			if advanced {
 				noBlockSince = time.Now()
 				if height%200 == 0 {
-					l(fmt.Sprintf("🧊 %-12s block %d", cc.ChainId, height))
+					l(fmt.Sprintf("🧊 %-12s block %d via %s", cc.ChainId, height, headURL))
 				}
 			}
 
