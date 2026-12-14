@@ -3,6 +3,8 @@
 let currentTab = 'all';
 let allStatus = [];
 const blocks = new Map();
+let ws = null;
+let reconnectTimer = null;
 
 function initApp() {
     showSkeleton();
@@ -42,6 +44,15 @@ function setupEventListeners() {
             const t = tab.getAttribute('data-tab');
             if (t) switchTab(t);
         });
+    });
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible') return;
+        // Hidden tabs intentionally drop websocket updates; fetch the current
+        // snapshot immediately instead of waiting for the next block message.
+        loadState();
+        if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+            connect();
+        }
     });
 }
 
@@ -275,8 +286,13 @@ function escapeHtml(str) {
 }
 
 function connect() {
-    const s = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
-    s.onmessage = e => {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    const socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+    ws = socket;
+    socket.onopen = () => clearTimeout(reconnectTimer);
+    socket.onmessage = e => {
         try {
             const m = JSON.parse(e.data);
             if (m.msgType === "update" && document.visibilityState !== "hidden") {
@@ -286,5 +302,9 @@ function connect() {
             }
         } catch (x) { }
     };
-    s.onclose = () => setTimeout(connect, 3000);
+    socket.onclose = () => {
+        if (ws === socket) ws = null;
+        clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(connect, 3000);
+    };
 }

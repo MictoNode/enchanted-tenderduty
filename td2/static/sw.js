@@ -1,5 +1,5 @@
 // Node Monitor Service Worker
-const CACHE_NAME = 'node-monitor-v11';
+const CACHE_NAME = 'node-monitor-v12';
 const STATIC_ASSETS = [
     '/',
     '/index.html',
@@ -9,7 +9,7 @@ const STATIC_ASSETS = [
     '/css/styles.css?v=15',
     '/js/lodash.min.js',
     '/grid.js?v=12',
-    '/status.js?v=12',
+    '/status.js?v=13',
     '/icon-192.png',
     '/icon-512.png',
     '/manifest.json'
@@ -54,8 +54,13 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    // For API requests and dynamic data, always go network first
-    if (url.pathname.startsWith('/api') || url.pathname === '/websocket') {
+    // Dynamic endpoints must never be served from the static cache. In
+    // particular /state was cached cache-first, so a reload showed an old
+    // snapshot while the websocket was still connecting.
+    if (event.request.method !== 'GET' ||
+        url.pathname === '/state' || url.pathname === '/logs' ||
+        url.pathname === '/logsenabled' || url.pathname === '/ws' ||
+        url.pathname.startsWith('/api') || url.pathname === '/websocket') {
         return; // Let the browser handle these normally
     }
 

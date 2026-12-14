@@ -124,6 +124,7 @@ func Serve(port string, updates chan *ChainStatus, logs chan LogMessage, hideLog
 
 	http.HandleFunc("/logsenabled", func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
+		writer.Header().Set("Cache-Control", "no-store")
 		writer.Header().Set("Access-Control-Allow-Origin", "*")
 		j, _ := json.Marshal(map[string]bool{"enabled": !hideLogs})
 		_, _ = writer.Write(j)
@@ -131,12 +132,14 @@ func Serve(port string, updates chan *ChainStatus, logs chan LogMessage, hideLog
 
 	http.HandleFunc("/logs", func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
+		writer.Header().Set("Cache-Control", "no-store")
 		writer.Header().Set("Access-Control-Allow-Origin", "*")
 		_, _ = writer.Write(logCache)
 	})
 
 	http.HandleFunc("/state", func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
+		writer.Header().Set("Cache-Control", "no-store")
 		writer.Header().Set("Access-Control-Allow-Origin", "*")
 		_, _ = writer.Write(statusCache)
 	})
