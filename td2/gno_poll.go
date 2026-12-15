@@ -77,6 +77,10 @@ func gnoSignState(valAddr string, cr *gnoCommitResult) StatusType {
 	return Statusmissed
 }
 
+// gnoDefaultSignedBlocksWindow is the default size of the gno sliding
+// signing-health window.
+const gnoDefaultSignedBlocksWindow = 10000
+
 // gnoPollInterval is how often PollRun polls every configured node for the head
 // block. gnoPollIdleExit is how long PollRun waits with no height advance before
 // returning, so the run loop can re-evaluate the endpoints.
@@ -141,10 +145,18 @@ func (cc *ChainConfig) PollRun() {
 	l(fmt.Sprintf("⚙️ %-12s polling %d node(s) for new blocks", cc.ChainId, len(cc.Nodes)))
 	windowSize := cc.GnoSignedBlocksWindow
 	if windowSize <= 0 {
-		windowSize = 10000
+		windowSize = gnoDefaultSignedBlocksWindow
 	}
 	cc.stateMux.Lock()
-	cc.gnoWin = newGnoWindow(windowSize)
+	// Keep the window across poller restarts (idle-exit / RPC failures) so the
+	// uptime % does not reset to 0 and spend 10k blocks warming up again.
+	if cc.gnoWin == nil {
+		cc.gnoWin = newGnoWindow(windowSize)
+	}
+	if cc.valInfo != nil {
+		cc.valInfo.Missed = int64(cc.gnoWin.Missed())
+		cc.valInfo.Window = int64(cc.gnoWin.Window())
+	}
 	cc.stateMux.Unlock()
 	noBlockSince := time.Now()
 	tick := time.NewTicker(gnoPollInterval)

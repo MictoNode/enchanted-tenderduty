@@ -120,13 +120,15 @@ type espressoSavedStats struct {
 }
 
 // gnoSavedStats persists gnoland cumulative counters (prometheus gauges +
-// consecutive-miss streak) across restart. valInfo.Missed/Window are NOT
-// persisted — they come from the ephemeral gnoWin sliding ring (warm-up).
+// consecutive-miss streak) and the sliding signing-health window across
+// restart, so a restart does not reset the dashboard uptime % to 0/N.
 type gnoSavedStats struct {
 	TotalSigns      float64 `json:"total_signs"`
 	TotalProps      float64 `json:"total_props"`
 	TotalMiss       float64 `json:"total_miss"`
 	ConsecutiveMiss float64 `json:"consecutive_miss"`
+	// Window is the sliding signing-health ring oldest-first (true = missed).
+	Window []bool `json:"window,omitempty"`
 	// LastBlockNum and LastBlockTime let a restarted process resume where it
 	// stopped. Without them a restart during a chain halt re-evaluates the
 	// frozen head as fresh blocks (refreshing lastBlockTime and masking the
@@ -520,6 +522,19 @@ func validateConfig(c *Config) (fatal bool, problems []string) {
 		if v.Type == "gnoland" && v.ValAddress == "" {
 			problems = append(problems, fmt.Sprintf("warn: %20s gnoland chain has no valoper_address; the signing address cannot be resolved and block monitoring stays inactive", k))
 		}
+		if v.Type == "gnoland" {
+			if v.GnoSignedBlocksWindow <= 0 {
+				v.GnoSignedBlocksWindow = gnoDefaultSignedBlocksWindow
+			}
+			if v.gnoWin == nil {
+				v.gnoWin = newGnoWindow(v.GnoSignedBlocksWindow)
+			}
+			// loadConfig restores the persisted signing window before
+			// validateConfig resets valInfo; republish the counts so the
+			// dashboard uptime % is right immediately after a restart.
+			v.valInfo.Missed = int64(v.gnoWin.Missed())
+			v.valInfo.Window = int64(v.gnoWin.Window())
+		}
 		if v.Type == "espresso" {
 			if v.EspressoDutyWindow <= 0 {
 				v.EspressoDutyWindow = espressoDefaultDutyWindow
@@ -857,9 +872,17 @@ func loadConfig(yamlFile, stateFile, chainConfigDirectory string, password *stri
 			} else {
 				c.Chains[k].lastBlockTime = time.Now()
 			}
-			// valInfo.Missed/Window are NOT restored: they come from the ephemeral
-			// gnoWin sliding ring (warm-up after restart), not a persisted counter.
-			l(fmt.Sprintf("📂 restored gno counters for %s", k))
+			if c.Chains[k].GnoSignedBlocksWindow <= 0 {
+				c.Chains[k].GnoSignedBlocksWindow = gnoDefaultSignedBlocksWindow
+			}
+			c.Chains[k].gnoWin = newGnoWindow(c.Chains[k].GnoSignedBlocksWindow)
+			for _, missed := range v.Window {
+				c.Chains[k].gnoWin.Push(missed)
+			}
+			c.Chains[k].valInfo.Missed = int64(c.Chains[k].gnoWin.Missed())
+			c.Chains[k].valInfo.Window = int64(c.Chains[k].gnoWin.Window())
+			l(fmt.Sprintf("📂 restored gno counters for %s (missed=%d window=%d)",
+				k, c.Chains[k].valInfo.Missed, c.Chains[k].valInfo.Window))
 		}
 	}
 

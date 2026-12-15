@@ -153,6 +153,41 @@ func TestPollRunRestartDoesNotAdvanceOnStaleHead(t *testing.T) {
 	}
 }
 
+// TestPollRunRestartPreservesSigningWindow: when PollRun exits (idle-exit or an
+// RPC failure) and the run loop restarts it, the in-memory signing window must
+// survive — otherwise uptime % resets and spends gno_signed_blocks_window blocks
+// warming up again.
+func TestPollRunRestartPreservesSigningWindow(t *testing.T) {
+	shortenPollTimers(t, 20*time.Millisecond, 150*time.Millisecond)
+
+	signing := "1111111123456789abcdef0123456789abcdef01"
+	srv := httptest.NewServer(gnoNodeHandler(
+		func() int64 { return 100 },
+		func(int64) (string, string) { return signing, signing },
+	))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	withCtx(t, ctx)
+
+	cc := newGnoTestChain("Gnoland-T", "t", srv.URL, signing, true, 100)
+	cc.lastBlockTime = time.Now().Add(-10 * time.Minute)
+	cc.gnoWin = newGnoWindow(10)
+	cc.gnoWin.Push(true)
+	cc.gnoWin.Push(false)
+
+	cc.PollRun()
+	cc.PollRun()
+
+	if cc.gnoWin == nil || cc.gnoWin.Window() != 2 || cc.gnoWin.Missed() != 1 {
+		t.Fatalf("window lost across poller restart: %+v", cc.gnoWin)
+	}
+	if cc.valInfo.Missed != 1 || cc.valInfo.Window != 2 {
+		t.Fatalf("restored window counts not published: missed=%d window=%d", cc.valInfo.Missed, cc.valInfo.Window)
+	}
+}
+
 // A network upgrade leaves one gno RPC at the old head and another advancing.
 // PollRun must take the highest head even when the upgraded node is still
 // flagged catching-up (down+syncing) from the health probe.

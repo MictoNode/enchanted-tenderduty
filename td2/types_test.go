@@ -83,7 +83,10 @@ func TestSavedStateGnoCountersRoundTrip(t *testing.T) {
 	lastAt := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
 	s := savedState{
 		GnoCounters: map[string]*gnoSavedStats{
-			"gno": {TotalSigns: 90, TotalProps: 5, TotalMiss: 7, ConsecutiveMiss: 3, LastBlockNum: 1234, LastBlockTime: lastAt},
+			"gno": {
+				TotalSigns: 90, TotalProps: 5, TotalMiss: 7, ConsecutiveMiss: 3,
+				Window: []bool{true, false, true}, LastBlockNum: 1234, LastBlockTime: lastAt,
+			},
 		},
 	}
 	b, err := json.Marshal(&s)
@@ -97,6 +100,9 @@ func TestSavedStateGnoCountersRoundTrip(t *testing.T) {
 	g := back.GnoCounters["gno"]
 	if g == nil || g.TotalSigns != 90 || g.TotalMiss != 7 || g.ConsecutiveMiss != 3 {
 		t.Fatalf("round-trip lost gno counters: %+v", back.GnoCounters)
+	}
+	if len(g.Window) != 3 || !g.Window[0] || g.Window[1] || !g.Window[2] {
+		t.Fatalf("round-trip lost gno signing window: %v", g.Window)
 	}
 	if g.LastBlockNum != 1234 || !g.LastBlockTime.Equal(lastAt) {
 		t.Fatalf("round-trip lost gno last block state: %+v", g)
@@ -280,5 +286,115 @@ chains:
 	}
 	if got := c.Chains["stale"].lastBlockTime; time.Since(got) > time.Minute {
 		t.Fatalf("long-downtime lastBlockTime must restart the stall clock at process start, got %s", got)
+	}
+}
+
+// TestGnoSigningWindowSurvivesRestart: the gno sliding signing-health window
+// must persist through a process restart (snapshot -> loadConfig ->
+// validateConfig) so dashboard uptime % does not reset to 0/N and warm up for
+// hours. Oldest entries are evicted when the configured cap shrinks.
+func TestGnoSigningWindowSurvivesRestart(t *testing.T) {
+	oldAlarms, oldLogs := alarms, logs
+	defer func() { alarms, logs = oldAlarms, oldLogs }()
+	logs = make(chan interface{}, 20)
+	alarms = &alarmCache{
+		SentPdAlarms:  make(map[string]time.Time),
+		SentTgAlarms:  make(map[string]time.Time),
+		SentDiAlarms:  make(map[string]time.Time),
+		SentSlkAlarms: make(map[string]time.Time),
+		SentPoAlarms:  make(map[string]time.Time),
+		AllAlarms:     make(map[string]map[string]time.Time),
+	}
+
+	dir := t.TempDir()
+	configFile := filepath.Join(dir, "config.yml")
+	stateFile := filepath.Join(dir, "state.json")
+	chainsDir := filepath.Join(dir, "chains.d")
+	if err := os.Mkdir(chainsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configFile, []byte(`
+chains:
+  gno:
+    chain_id: gnoland-1
+    type: gnoland
+    valoper_address: g1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+    gno_signed_blocks_window: 4
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Cap is 4: the first entry must be evicted, leaving [false, true, false, false].
+	b, err := json.Marshal(&savedState{
+		GnoCounters: map[string]*gnoSavedStats{
+			"gno": {Window: []bool{true, false, true, false, false}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stateFile, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	password := ""
+	c, err := loadConfig(configFile, stateFile, chainsDir, &password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc := c.Chains["gno"]
+	if cc.gnoWin == nil || cc.gnoWin.Window() != 4 || cc.gnoWin.Missed() != 1 {
+		t.Fatalf("window not restored: %+v", cc.gnoWin)
+	}
+	if cc.valInfo.Missed != 1 || cc.valInfo.Window != 4 {
+		t.Fatalf("restored counts not published: missed=%d window=%d", cc.valInfo.Missed, cc.valInfo.Window)
+	}
+	if fatal, problems := validateConfig(c); fatal {
+		t.Fatalf("validateConfig fatal: %v", problems)
+	}
+	if cc.valInfo.Missed != 1 || cc.valInfo.Window != 4 {
+		t.Fatalf("validateConfig wiped restored counts: missed=%d window=%d", cc.valInfo.Missed, cc.valInfo.Window)
+	}
+	want := []bool{false, true, false, false}
+	got := cc.gnoWin.Entries()
+	if len(got) != len(want) {
+		t.Fatalf("entries len=%d, want %d (%v)", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("entries[%d]=%v, want %v (%v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+// TestSnapshotPersistsGnoSigningWindow: snapshotStateOf must include the gno
+// sliding window in the saved state file.
+func TestSnapshotPersistsGnoSigningWindow(t *testing.T) {
+	origAlarms := alarms
+	t.Cleanup(func() { alarms = origAlarms })
+	alarms = &alarmCache{
+		AllAlarms:      map[string]map[string]time.Time{},
+		flappingAlarms: map[string]map[string]time.Time{},
+	}
+
+	cc := &ChainConfig{name: "Gnoland-T", Type: "gnoland", valInfo: &ValInfo{}}
+	cc.gnoWin = newGnoWindow(8)
+	for _, miss := range []bool{true, false, true, false} {
+		cc.gnoWin.Push(miss)
+	}
+	cfg := &Config{Chains: map[string]*ChainConfig{"Gnoland-T": cc}}
+	b, err := snapshotStateOf(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved savedState
+	if err := json.Unmarshal(b, &saved); err != nil {
+		t.Fatal(err)
+	}
+	gs := saved.GnoCounters["Gnoland-T"]
+	if gs == nil || len(gs.Window) != 4 {
+		t.Fatalf("gno signing window missing from state: %s", string(b))
+	}
+	if !gs.Window[0] || gs.Window[1] || !gs.Window[2] || gs.Window[3] {
+		t.Fatalf("unexpected persisted window: %v", gs.Window)
 	}
 }

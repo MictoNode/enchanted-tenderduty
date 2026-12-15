@@ -45,7 +45,8 @@ func (w *gnoWindow) Push(missed bool) {
 func (w *gnoWindow) Missed() int { return w.missed }
 
 // Entries returns the window's outcomes oldest-first. Used to persist the
-// espresso duty window so a restart does not spend hours warming it up.
+// espresso duty window and the gno signing window so a restart does not spend
+// hours warming them up.
 func (w *gnoWindow) Entries() []bool {
 	out := make([]bool, 0, w.size)
 	start := w.head - w.size

@@ -185,11 +185,15 @@ func snapshotStateOf(c *Config) ([]byte, error) {
 	for k, v := range chains {
 		v.stateMux.RLock()
 		if v.Type == "gnoland" && v.valInfo != nil {
-			gnoCounters[k] = &gnoSavedStats{
+			gs := &gnoSavedStats{
 				TotalSigns: v.statTotalSigns, TotalProps: v.statTotalProps,
 				TotalMiss: v.statTotalMiss, ConsecutiveMiss: v.statConsecutiveMiss,
 				LastBlockNum: v.lastBlockNum, LastBlockTime: v.lastBlockTime,
 			}
+			if v.gnoWin != nil {
+				gs.Window = v.gnoWin.Entries()
+			}
+			gnoCounters[k] = gs
 		}
 		v.stateMux.RUnlock()
 	}
